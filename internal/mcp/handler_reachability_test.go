@@ -139,6 +139,9 @@ func TestPortManagerBindFailureRecordsListenerProbe(t *testing.T) {
 			if record.Message != "streamable MCP listener error" {
 				continue
 			}
+			if err := pm.Close(); err != nil {
+				t.Fatalf("close port manager: %v", err)
+			}
 			value, ok := store.Get("bind-failure")
 			if !ok {
 				t.Fatal("bind failure did not create reachability evidence")
