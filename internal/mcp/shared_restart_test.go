@@ -226,93 +226,6 @@ func TestSharedRestartGateDrainWaitEndsOnTimeout(t *testing.T) {
 	}
 }
 
-func TestSharedRestartGateCancelPendingCancelsForwardingContexts(t *testing.T) {
-	gate := NewSharedRestartGate()
-	if refs := gate.CancelPending(); refs != nil {
-		t.Fatalf("CancelPending on an open gate returned %v, want none", refs)
-	}
-	_, release, err := gate.enter()
-	if err != nil {
-		t.Fatal(err)
-	}
-	forwarding, endForwarding := gate.bindCutover(context.Background())
-	defer endForwarding()
-	if err := gate.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	if refs := gate.CancelPending(); !slices.Equal(refs, sharedRestartRefs(1)) {
-		t.Fatalf("CancelPending returned %v, want 1", refs)
-	}
-	select {
-	case <-forwarding.Done():
-		if !errors.Is(forwarding.Err(), context.Canceled) {
-			t.Fatalf("forwarding context ended with %v, want context.Canceled", forwarding.Err())
-		}
-	case <-time.After(sharedRestartWait):
-		t.Fatal("CancelPending did not end a forwarding context bound before the commit")
-	}
-	late, endLate := gate.bindCutover(context.Background())
-	if !errors.Is(late.Err(), context.Canceled) {
-		t.Fatalf("forwarding context bound after the commit has error %v, want context.Canceled at once", late.Err())
-	}
-	endLate()
-	if refs := gate.CancelPending(); !slices.Equal(refs, sharedRestartRefs(1)) {
-		t.Errorf("repeated CancelPending returned %v, want the same held reference 1", refs)
-	}
-
-	release()
-	if refs, err := gate.WaitDrained(context.Background(), 0); err != nil || refs != nil {
-		t.Fatalf("wait after the held request ended = %v, %v, want drained", refs, err)
-	}
-	gate.Abort()
-	fresh, endFresh := gate.bindCutover(context.Background())
-	defer endFresh()
-	if refs := gate.CancelPending(); refs != nil {
-		t.Errorf("CancelPending on a reopened gate returned %v, want none", refs)
-	}
-	select {
-	case <-fresh.Done():
-		t.Fatalf("forwarding context after Abort ended with %v, want it to stay open", fresh.Err())
-	case <-time.After(20 * time.Millisecond):
-	}
-	if ref, release, err := gate.enter(); err != nil || ref != 2 {
-		t.Errorf("enter after Abort = %d, %v, want reference 2", ref, err)
-	} else {
-		release()
-	}
-}
-
-func TestSharedRestartAbortDoesNotCancelHeldForwarding(t *testing.T) {
-	gate := NewSharedRestartGate()
-	_, release, err := gate.enter()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	forwarding, cancel := gate.bindCutover(context.Background())
-	defer cancel()
-	if err := gate.Close(); err != nil {
-		t.Fatal(err)
-	}
-	gate.Abort()
-	select {
-	case <-forwarding.Done():
-		t.Fatalf("aborted restart cancelled a held forwarding context: %v", forwarding.Err())
-	default:
-	}
-	if err := gate.Close(); err != nil {
-		t.Fatal(err)
-	}
-	gate.CancelPending()
-	// A later cutover must also cancel requests admitted before the abort.
-	select {
-	case <-forwarding.Done():
-	case <-time.After(sharedRestartWait):
-		t.Fatal("later cutover did not cancel a request held across abort")
-	}
-}
-
 // sharedRestartProxy returns a shared proxy with an injected restart gate and
 // the channel on which the fixture reports each downstream tools/call.
 func sharedRestartProxy(t *testing.T, name string) (*SharedRestartGate, *session.SharedSessionManager, *metrics.ServerMetrics, chan net.Conn, http.Handler) {
@@ -569,45 +482,18 @@ func TestSharedRestartProxyDrainSpansInFlightCall(t *testing.T) {
 		t.Fatalf("drain after the reply was written = %v, %v, want drained", refs, err)
 	}
 
-	// At the committed deadline the cutover ends the forwarding context. The
-	// caller gets an error; the downstream call is neither replayed nor killed.
 	gate.Abort()
-	second := call()
-	awaitDownstreamCall("call to cancel")
-	if err := gate.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if refs, err := gate.WaitDrained(ctx, 20*time.Millisecond); !errors.Is(err, ErrSharedRestartDrainTimeout) || !slices.Equal(refs, sharedRestartRefs(3)) {
-		t.Fatalf("drain before the cutover = %v, %v; want timeout holding 3", refs, err)
-	}
-	if refs := gate.CancelPending(); !slices.Equal(refs, sharedRestartRefs(3)) {
-		t.Fatalf("CancelPending returned %v, want 3", refs)
-	}
-	select {
-	case err := <-second:
-		if err == nil || !strings.Contains(err.Error(), "context canceled") {
-			t.Fatalf("cancelled call = %v, want a context canceled error", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("cutover did not end the call still held at the deadline")
-	}
-	assertNoDownstreamCall("replay after the cutover")
-	if refs, err := gate.WaitDrained(ctx, sharedRestartWait); err != nil || refs != nil {
-		t.Fatalf("drain after the cutover = %v, %v, want drained", refs, err)
-	}
-
-	gate.Abort()
-	third := call()
-	thirdConn := awaitDownstreamCall("call after the cutover")
-	if _, err := fmt.Fprintln(thirdConn, "release"); err != nil {
+	afterAbort := call()
+	afterAbortConn := awaitDownstreamCall("call after Abort")
+	if _, err := fmt.Fprintln(afterAbortConn, "release"); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-third:
+	case err := <-afterAbort:
 		if err != nil {
-			t.Fatalf("call after the cutover = %v, want the downstream still serving", err)
+			t.Fatalf("call after Abort = %v, want the downstream still serving", err)
 		}
 	case <-ctx.Done():
-		t.Fatal("call after the cutover did not complete")
+		t.Fatal("call after Abort did not complete")
 	}
 }

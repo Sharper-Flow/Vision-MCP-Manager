@@ -23,8 +23,6 @@ func TestAdminRestartDrainWire(t *testing.T) {
 	}{
 		{"drained", &RestartDrain{Outcome: "drained", TimeoutMS: 5000}, nil,
 			map[string]any{"outcome": "drained", "timeout_ms": float64(5000), "remaining_requests": []any{}}, true},
-		{"timed out", &RestartDrain{Outcome: "timed_out", TimeoutMS: 5000, RemainingRequests: []uint64{7, 19}}, nil,
-			map[string]any{"outcome": "timed_out", "timeout_ms": float64(5000), "remaining_requests": []any{float64(7), float64(19)}}, true},
 		{"restart error", &RestartDrain{Outcome: "timed_out", TimeoutMS: 5000, RemainingRequests: []uint64{7}}, errors.New("restart failed"),
 			map[string]any{"outcome": "timed_out", "timeout_ms": float64(5000), "remaining_requests": []any{float64(7)}}, false},
 		{"non-shared", nil, nil, nil, true},

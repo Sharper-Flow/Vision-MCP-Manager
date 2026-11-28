@@ -192,19 +192,12 @@ func (l *LifecycleReservation) Snapshot() (*config.ServerConfig, State, error) {
 	return srv.Config, srv.State, nil
 }
 
-// Restart stops and starts the reserved server. commit, when given, runs once
-// under the registry lock at the stop's commit point, after the last check of
-// precommit; committed reports whether it ran. After the commit only lifetime
-// can cancel the remaining work. commit must not call the registry.
-func (l *LifecycleReservation) Restart(precommit, lifetime context.Context, tracked bool, commit func()) (bool, error) {
+// Restart stops and starts the reserved server. It checks precommit under the
+// registry lock at the stop's commit point and reports whether the stop
+// committed. After the commit only lifetime can cancel the remaining work.
+func (l *LifecycleReservation) Restart(precommit, lifetime context.Context, tracked bool) (bool, error) {
 	r := l.registry
-	committed := false
-	err := r.stopWithCommit(precommit, lifetime, l.name, tracked, func() {
-		committed = true
-		if commit != nil {
-			commit()
-		}
-	})
+	committed, err := r.stopServer(precommit, lifetime, l.name, tracked)
 	if err != nil {
 		return committed, err
 	}
@@ -631,31 +624,33 @@ func (r *Registry) Stop(name string) error {
 }
 
 func (r *Registry) stop(ctx context.Context, name string, tracked bool) error {
-	return r.stopWithCommit(ctx, ctx, name, tracked, nil)
+	_, err := r.stopServer(context.Background(), ctx, name, tracked)
+	return err
 }
 
-func (r *Registry) stopWithCommit(precommit, ctx context.Context, name string, tracked bool, commit func()) error {
+// stopServer stops the named server and reports whether the stop committed,
+// that is, whether it moved a server that was not stopped to StateStopping.
+// precommit is checked once, under the registry lock, just before that move;
+// a caller whose stop must not be abandoned passes context.Background(). ctx
+// bounds the work after the commit.
+func (r *Registry) stopServer(precommit, ctx context.Context, name string, tracked bool) (bool, error) {
 	r.mu.Lock()
 	srv, exists := r.servers[name]
 	if !exists {
 		r.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrServerNotFound, name)
+		return false, fmt.Errorf("%w: %s", ErrServerNotFound, name)
 	}
 
 	if srv.State == StateStopped {
 		r.mu.Unlock()
-		return nil // Already stopped, not an error
+		return false, nil // Already stopped, not an error
 	}
 
-	// The commit's cancellation check shares this lock hold with the state
-	// change below: a cancellation observed here precedes the commit, and one
-	// not observed here follows it.
-	if commit != nil {
-		if err := precommit.Err(); err != nil {
-			r.mu.Unlock()
-			return err
-		}
-		commit()
+	// The cancellation check shares this lock hold with the state change:
+	// cancellation observed here precedes the stop's commit.
+	if err := precommit.Err(); err != nil {
+		r.mu.Unlock()
+		return false, err
 	}
 	srv.State = StateStopping
 	r.mu.Unlock()
@@ -668,7 +663,7 @@ func (r *Registry) stopWithCommit(precommit, ctx context.Context, name string, t
 			srv.State = StateFailed
 			srv.LastError = err
 			r.mu.Unlock()
-			return fmt.Errorf("stop server %s: %w", name, err)
+			return true, fmt.Errorf("stop server %s: %w", name, err)
 		}
 	}
 
@@ -683,7 +678,7 @@ func (r *Registry) stopWithCommit(precommit, ctx context.Context, name string, t
 	)
 
 	// Fire event after successful stop (outside lock)
-	return r.emitLifecycle(ctx, ServerEvent{
+	return true, r.emitLifecycle(ctx, ServerEvent{
 		Type:   EventServerStopped,
 		Name:   name,
 		Server: srv,
@@ -697,7 +692,7 @@ func (r *Registry) Restart(name string) error {
 		return err
 	}
 	defer l.Release()
-	_, err = l.Restart(context.Background(), context.Background(), false, nil)
+	_, err = l.Restart(context.Background(), context.Background(), false)
 	return err
 }
 

@@ -7,8 +7,6 @@ import (
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 var (
@@ -36,12 +34,11 @@ type SharedRestartRef uint64
 //     ErrSharedRestartInProgress.
 //  2. WaitDrained blocks until every held request has written its response,
 //     the coordinator's context ends, or the passed duration elapses.
-//  3. CancelPending, only once the coordinator commits to the cutover at that
-//     deadline, ends the SDK forwarding contexts of the requests still held.
+//  3. Abort reopens admission when the restart is abandoned before the
+//     replacement downstream is admitted, including when the drain times out,
+//     the coordinator's context ends, or the registry refuses the stop.
 //
-// Neither a timeout nor a completed drain reopens admission. Abort reopens it,
-// and the coordinator calls Abort only for a restart abandoned before the
-// replacement downstream is admitted.
+// Neither a timeout nor a completed drain reopens admission by itself.
 //
 // Held means an application request: a POST whose envelope carries a client
 // request other than ping. Ping, responses, notifications, GET/SSE and DELETE
@@ -57,23 +54,15 @@ type SharedRestartGate struct {
 	// idle is closed while held is empty. Admitting into an empty gate
 	// replaces it with an open channel, so a waiter can select on it.
 	idle chan struct{}
-
-	// cutover ends when CancelPending commits. Abort replaces it, so a
-	// reopened gate starts with no committed cutover.
-	cutover       context.Context
-	cutoverCancel context.CancelFunc
 }
 
 // NewSharedRestartGate returns an open gate that holds no request.
 func NewSharedRestartGate() *SharedRestartGate {
-	cutover, cancel := context.WithCancel(context.Background())
 	idle := make(chan struct{})
 	close(idle)
 	return &SharedRestartGate{
-		held:          make(map[SharedRestartRef]struct{}),
-		idle:          idle,
-		cutover:       cutover,
-		cutoverCancel: cancel,
+		held: make(map[SharedRestartRef]struct{}),
+		idle: idle,
 	}
 }
 
@@ -125,35 +114,13 @@ func (g *SharedRestartGate) WaitDrained(ctx context.Context, timeout time.Durati
 	}
 }
 
-// CancelPending commits the cutover: every method the SDK handles on the proxy
-// from now on, including the ones already forwarding, receives a cancelled
-// forwarding context, so the SDK retires its outgoing downstream calls. The
-// downstream is neither killed nor replayed. Call it only at the committed
-// drain deadline, after Close; on an open gate it does nothing. It returns the
-// references still held.
-func (g *SharedRestartGate) CancelPending() []SharedRestartRef {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !g.closed {
-		return nil
-	}
-	g.cutoverCancel()
-	return g.pendingLocked()
-}
-
 // Abort reopens admission after a restart that was abandoned before the
 // replacement downstream was admitted. Requests held before Close stay held.
 // On an open gate it does nothing.
 func (g *SharedRestartGate) Abort() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.closed {
-		return
-	}
 	g.closed = false
-	if g.cutover.Err() != nil {
-		g.cutover, g.cutoverCancel = context.WithCancel(context.Background())
-	}
 }
 
 // enter admits one application request and returns its reference and a
@@ -206,31 +173,9 @@ func (g *SharedRestartGate) admit(r *http.Request) (func(), error) {
 	return release, nil
 }
 
-// bindCutover returns a child of ctx that ends when the gate's cutover is
-// committed. A binding made after CancelPending is cancelled at once.
-func (g *SharedRestartGate) bindCutover(ctx context.Context) (context.Context, context.CancelFunc) {
-	g.mu.Lock()
-	cutover := g.cutover
-	g.mu.Unlock()
-	bound, cancel := context.WithCancel(ctx)
-	if cutover.Err() != nil {
-		cancel()
-		return bound, cancel
-	}
-	stop := context.AfterFunc(cutover, cancel)
-	return bound, func() {
-		stop()
-		cancel()
-	}
-}
-
 func (g *SharedRestartGate) pending() []SharedRestartRef {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.pendingLocked()
-}
-
-func (g *SharedRestartGate) pendingLocked() []SharedRestartRef {
 	if len(g.held) == 0 {
 		return nil
 	}
@@ -250,16 +195,4 @@ func (g *SharedRestartGate) undrained(err error) ([]SharedRestartRef, error) {
 		return nil, nil
 	}
 	return refs, err
-}
-
-// sharedRestartCutover is the receiving middleware of a shared proxy: every
-// method the SDK dispatches forwards under a context that ends at cutover.
-func sharedRestartCutover(gate *SharedRestartGate) mcp.Middleware {
-	return func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			ctx, release := gate.bindCutover(ctx)
-			defer release()
-			return next(ctx, method, req)
-		}
-	}
 }

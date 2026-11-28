@@ -20,6 +20,7 @@ import (
 
 	"github.com/Sharper-Flow/Vision-MCP-Manager/internal/admin"
 	"github.com/Sharper-Flow/Vision-MCP-Manager/internal/config"
+	visionmcp "github.com/Sharper-Flow/Vision-MCP-Manager/internal/mcp"
 	"github.com/Sharper-Flow/Vision-MCP-Manager/internal/server"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -62,23 +63,30 @@ func (w *restartDrainWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// restartDrainScenario selects what one run of the shared-restart harness
-// adds to a targeted restart while a call's reply is blocked at the response
-// writer.
+// restartDrainScenario selects the conditions of a shared restart with a held call.
 type restartDrainScenario struct {
 	timedOut       bool // drain deadline of 500ms
 	concurrentStop bool // ordinary Stop attempted during the drain
 	betweenGates   bool // stop handler held after it removed the old gate
 	cancelDrain    bool // daemon shutdown signalled during the drain
 	checkShutdown  bool // daemon Stop instead of a restart
+	holdDownstream bool // fixture withholds its reply until the restart has begun
 }
 
 func TestTargetedRestartDrainsSharedStdioCall(t *testing.T) {
 	testSharedRestartDrain(t, restartDrainScenario{})
 }
 
-func TestSharedRestartDrainReceiptTimeout(t *testing.T) {
+func TestTargetedRestartDrainsInFlightSharedStdioCall(t *testing.T) {
+	testSharedRestartDrain(t, restartDrainScenario{holdDownstream: true})
+}
+
+func TestSharedRestartDrainTimeoutAbortsPendingReply(t *testing.T) {
 	testSharedRestartDrain(t, restartDrainScenario{timedOut: true})
+}
+
+func TestSharedRestartDrainTimeoutAbortsInFlightCall(t *testing.T) {
+	testSharedRestartDrain(t, restartDrainScenario{timedOut: true, holdDownstream: true})
 }
 
 func TestSharedRestartRejectsConcurrentStop(t *testing.T) {
@@ -394,19 +402,36 @@ func testSharedRestartDrain(t *testing.T, scenario restartDrainScenario) {
 	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "accepted\n" {
 		t.Fatalf("fixture acceptance = %q, %v", buf, err)
 	}
-
-	if _, err := conn.Write([]byte("release\n")); err != nil {
-		t.Fatalf("release fixture: %v", err)
+	fixtureReleased := false
+	releaseFixture := func() error {
+		if fixtureReleased {
+			return nil
+		}
+		fixtureReleased = true
+		_, err := conn.Write([]byte("release\n"))
+		return err
 	}
-	select {
-	case <-reached:
-	case <-ctx.Done():
-		t.Fatal("successful gateway reply did not reach response writer")
+	// A failure while the fixture holds its reply must not leave the call held through cleanup.
+	defer func() { _ = releaseFixture() }()
+
+	if !scenario.holdDownstream {
+		if err := releaseFixture(); err != nil {
+			t.Fatalf("release fixture: %v", err)
+		}
+		select {
+		case <-reached:
+		case <-ctx.Done():
+			t.Fatal("successful gateway reply did not reach response writer")
+		}
 	}
 	select {
 	case outcome := <-callDone:
 		t.Fatalf("reply forwarded before response writer was released: result=%+v error=%v", outcome.result, outcome.err)
 	default:
+	}
+	oldGate, ok := d.sharedRestartGates.Load("held")
+	if !ok {
+		t.Fatal("shared proxy gate missing before restart")
 	}
 	restartStarted = true
 	go func() {
@@ -502,8 +527,8 @@ func testSharedRestartDrain(t *testing.T, scenario restartDrainScenario) {
 	if scenario.timedOut {
 		select {
 		case <-restartComplete:
-			if restartErr != nil {
-				t.Fatalf("restart: %v", restartErr)
+			if !errors.Is(restartErr, visionmcp.ErrSharedRestartDrainTimeout) || !strings.Contains(restartErr.Error(), "with 1 active request; held was not restarted") {
+				t.Fatalf("restart error = %v, want drain timeout", restartErr)
 			}
 			if receipt == nil || receipt.Outcome != "timed_out" || receipt.TimeoutMS != 500 || len(receipt.RemainingRequests) != 1 || receipt.RemainingRequests[0] == 0 {
 				t.Fatalf("invalid timeout receipt: %+v", receipt)
@@ -511,7 +536,95 @@ func testSharedRestartDrain(t *testing.T, scenario restartDrainScenario) {
 		case <-ctx.Done():
 			t.Fatal("timed-out restart did not complete")
 		}
+		currentGate, ok := d.sharedRestartGates.Load("held")
+		if !ok || currentGate != oldGate {
+			t.Fatal("timed-out restart replaced the proxy gate")
+		}
+		if state := d.registry.Get("held").State; state != server.StateRunning {
+			t.Fatalf("state after timeout = %s, want running", state)
+		}
+		select {
+		case <-started:
+			t.Fatal("timed-out restart started a replacement")
+		default:
+		}
+		select {
+		case err := <-serveDone:
+			t.Fatalf("timed-out restart closed the listener: %v", err)
+		default:
+		}
+		select {
+		case outcome := <-callDone:
+			t.Fatalf("held call ended after timeout: %+v", outcome)
+		default:
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+proxy.Addr().String()+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"held"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Mcp-Session-Id", "admission-probe")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || (response.StatusCode == http.StatusServiceUnavailable && bytes.Contains(body, []byte(`"reason":"restart_in_progress"`))) {
+			t.Fatalf("gate did not reopen: status=%d body=%q error=%v", response.StatusCode, body, err)
+		}
+		if scenario.holdDownstream {
+			if err := releaseFixture(); err != nil {
+				t.Fatalf("release fixture: %v", err)
+			}
+			select {
+			case <-reached:
+			case <-ctx.Done():
+				t.Fatal("gateway reply did not reach response writer")
+			}
+		}
+		close(releaseWrite)
+		released = true
+		select {
+		case outcome := <-callDone:
+			if outcome.err != nil || outcome.result == nil || outcome.result.IsError || len(outcome.result.Content) != 1 {
+				t.Fatalf("held call failed after timeout: %+v", outcome)
+			}
+			text, ok := outcome.result.Content[0].(*mcp.TextContent)
+			if !ok || text.Text != "completed" {
+				t.Fatalf("held call content = %+v", outcome.result.Content)
+			}
+		case <-ctx.Done():
+			t.Fatal("held call did not complete after timeout")
+		}
+		secondReceipt, err := d.restartServer(ctx, "held")
+		if err != nil || secondReceipt == nil || secondReceipt.Outcome != "drained" {
+			t.Fatalf("restart after timeout: receipt=%+v error=%v", secondReceipt, err)
+		}
+		freshGate, ok := d.sharedRestartGates.Load("held")
+		if !ok || freshGate == oldGate {
+			t.Fatal("successful retry did not publish a new gate")
+		}
+		select {
+		case err := <-serveDone:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Fatalf("listener stopped unexpectedly: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("successful retry did not close original listener")
+		}
 		return
+	}
+	if scenario.holdDownstream {
+		if err := releaseFixture(); err != nil {
+			t.Fatalf("release fixture: %v", err)
+		}
+		select {
+		case <-reached:
+		case <-ctx.Done():
+			t.Fatal("gateway reply did not reach response writer")
+		}
 	}
 	close(releaseWrite)
 	released = true

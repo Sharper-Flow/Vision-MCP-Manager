@@ -41,11 +41,10 @@ func (d *Daemon) sharedRestartDrainDuration() time.Duration {
 // other stop, start or restart of that name interleaves with it.
 //
 // A shared-stdio proxy holds its running calls in a restart gate: the restart
-// closes admission, waits for the calls, and cancels what remains at the
-// deadline. That cancellation is irreversible, so it is bound to the stop's
-// commit point. Until the commit, the request's end or the daemon's shutdown
-// reopens the gate and leaves the server untouched. After the commit only
-// shutdown applies, and the gate is never reopened.
+// closes admission and waits for the calls. Until the commit, the request's
+// end, the daemon's shutdown or the deadline reopens the gate and leaves the
+// server untouched. After the commit only shutdown applies, and the gate is
+// never reopened.
 //
 // Every other server restarts through the registry without waiting for
 // lifecycle event delivery.
@@ -61,7 +60,7 @@ func (d *Daemon) restartServer(ctx context.Context, name string) (*admin.Restart
 		return nil, err
 	}
 	if cfg.InferTransport() != config.TransportStdio || cfg.Stateful || cfg.SlotGroup != "" {
-		_, err := reservation.Restart(context.Background(), context.Background(), false, nil)
+		_, err := reservation.Restart(context.Background(), context.Background(), false)
 		return nil, err
 	}
 
@@ -105,18 +104,20 @@ func (d *Daemon) restartServer(ctx context.Context, name string) (*admin.Restart
 			return nil, err
 		}
 		if errors.Is(err, mcp.ErrSharedRestartDrainTimeout) {
+			gate.Abort()
 			receipt.Outcome = "timed_out"
 			for _, ref := range refs {
 				receipt.RemainingRequests = append(receipt.RemainingRequests, uint64(ref))
 			}
+			requests := "requests"
+			if len(refs) == 1 {
+				requests = "request"
+			}
+			return receipt, fmt.Errorf("%w after %s with %d active %s; %s was not restarted", err, timeout, len(refs), requests, name)
 		}
 	}
 
-	committed, err := reservation.Restart(precommit, d.restartCtx, true, func() {
-		if gate != nil && receipt.Outcome == "timed_out" {
-			gate.CancelPending()
-		}
-	})
+	committed, err := reservation.Restart(precommit, d.restartCtx, true)
 	if gate != nil && !committed {
 		gate.Abort()
 	}

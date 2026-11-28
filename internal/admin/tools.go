@@ -574,6 +574,8 @@ func (s *Server) toolRemove(ctx context.Context, args json.RawMessage) (*ToolCal
 // RestartDrain reports the bounded drain of requests for a shared target.
 // Outcome is "drained" or "timed_out". TimeoutMS must be positive.
 // RemainingRequests contains opaque request IDs; it must be empty when drained.
+// A "timed_out" restart is aborted: the target is not restarted, held requests
+// keep running, and admission reopens. The response has success=false and an error.
 type RestartDrain struct {
 	Outcome           string   `json:"outcome" jsonschema:"drained or timed_out"`
 	TimeoutMS         int64    `json:"timeout_ms" jsonschema:"Positive drain timeout in milliseconds"`
