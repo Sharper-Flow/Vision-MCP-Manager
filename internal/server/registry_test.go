@@ -35,7 +35,7 @@ func restartTracked(ctx context.Context, reg *Registry, name string) error {
 	if err := reg.WaitLifecycle(ctx, name); err != nil {
 		return err
 	}
-	_, err = reservation.Restart(ctx, ctx, true, nil)
+	_, err = reservation.Restart(ctx, ctx, true)
 	return err
 }
 
@@ -1193,7 +1193,7 @@ func TestRegistry_TrackedRestart_CancelledBeforeMutationLeavesServer(t *testing.
 	}
 }
 
-func TestRegistry_ReservationRestart_CancelledBeforeCommitSkipsCommit(t *testing.T) {
+func TestRegistry_ReservationRestart_CancelledBeforeCommitLeavesRunning(t *testing.T) {
 	reg, _ := newTestRegistry()
 	defer reg.Close()
 	if err := reg.Add("shared", &config.ServerConfig{Command: "sleep"}); err != nil {
@@ -1210,18 +1210,17 @@ func TestRegistry_ReservationRestart_CancelledBeforeCommitSkipsCommit(t *testing
 
 	precommit, cancel := context.WithCancel(context.Background())
 	cancel()
-	commits := 0
-	committed, err := reservation.Restart(precommit, context.Background(), true, func() { commits++ })
-	if !errors.Is(err, context.Canceled) || committed || commits != 0 {
-		t.Fatalf("cancelled restart committed=%v commits=%d err=%v", committed, commits, err)
+	committed, err := reservation.Restart(precommit, context.Background(), true)
+	if !errors.Is(err, context.Canceled) || committed {
+		t.Fatalf("cancelled restart committed=%v err=%v", committed, err)
 	}
 	if state := reg.Get("shared").State; state != StateRunning {
 		t.Fatalf("state after cancelled restart = %s, want running", state)
 	}
 
-	committed, err = reservation.Restart(context.Background(), context.Background(), true, func() { commits++ })
-	if err != nil || !committed || commits != 1 {
-		t.Fatalf("restart committed=%v commits=%d err=%v", committed, commits, err)
+	committed, err = reservation.Restart(context.Background(), context.Background(), true)
+	if err != nil || !committed {
+		t.Fatalf("restart committed=%v err=%v", committed, err)
 	}
 	if state := reg.Get("shared").State; state != StateRunning {
 		t.Fatalf("state after restart = %s, want running", state)
@@ -1269,10 +1268,9 @@ func newBlockedStopReservation(t *testing.T) (*Registry, *LifecycleReservation, 
 func TestRegistry_ReservationRestart_RequestEndAfterCommitStillStarts(t *testing.T) {
 	reg, reservation, entered, release := newBlockedStopReservation(t)
 	precommit, endRequest := context.WithCancel(context.Background())
-	commits := 0
 	outcome := make(chan reservationOutcome, 1)
 	go func() {
-		committed, err := reservation.Restart(precommit, context.Background(), true, func() { commits++ })
+		committed, err := reservation.Restart(precommit, context.Background(), true)
 		outcome <- reservationOutcome{committed: committed, err: err}
 	}()
 	<-entered
@@ -1280,8 +1278,8 @@ func TestRegistry_ReservationRestart_RequestEndAfterCommitStillStarts(t *testing
 	release()
 	select {
 	case got := <-outcome:
-		if !got.committed || got.err != nil || commits != 1 {
-			t.Fatalf("restart committed=%v commits=%d err=%v", got.committed, commits, got.err)
+		if !got.committed || got.err != nil {
+			t.Fatalf("restart committed=%v err=%v", got.committed, got.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("restart did not finish after its stop handler returned")
@@ -1294,10 +1292,9 @@ func TestRegistry_ReservationRestart_RequestEndAfterCommitStillStarts(t *testing
 func TestRegistry_ReservationRestart_ShutdownAfterCommitDoesNotStart(t *testing.T) {
 	reg, reservation, entered, release := newBlockedStopReservation(t)
 	lifetime, shutdown := context.WithCancel(context.Background())
-	commits := 0
 	outcome := make(chan reservationOutcome, 1)
 	go func() {
-		committed, err := reservation.Restart(context.Background(), lifetime, true, func() { commits++ })
+		committed, err := reservation.Restart(context.Background(), lifetime, true)
 		outcome <- reservationOutcome{committed: committed, err: err}
 	}()
 	<-entered
@@ -1309,8 +1306,8 @@ func TestRegistry_ReservationRestart_ShutdownAfterCommitDoesNotStart(t *testing.
 	shutdown()
 	select {
 	case got := <-outcome:
-		if !got.committed || !errors.Is(got.err, context.Canceled) || commits != 1 {
-			t.Fatalf("restart committed=%v commits=%d err=%v", got.committed, commits, got.err)
+		if !got.committed || !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("restart committed=%v err=%v", got.committed, got.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("shutdown did not end the committed restart")

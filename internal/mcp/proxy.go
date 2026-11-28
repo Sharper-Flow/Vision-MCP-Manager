@@ -420,7 +420,6 @@ func NewProxyHandler(cfg ProxyConfig) http.Handler {
 				)
 				return nil
 			}
-			srv.AddReceivingMiddleware(sharedRestartCutover(restartGate))
 			return srv
 		}
 

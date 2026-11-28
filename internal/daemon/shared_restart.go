@@ -60,7 +60,7 @@ func (d *Daemon) restartServer(ctx context.Context, name string) (*admin.Restart
 		return nil, err
 	}
 	if cfg.InferTransport() != config.TransportStdio || cfg.Stateful || cfg.SlotGroup != "" {
-		_, err := reservation.Restart(context.Background(), context.Background(), false, nil)
+		_, err := reservation.Restart(context.Background(), context.Background(), false)
 		return nil, err
 	}
 
@@ -117,7 +117,7 @@ func (d *Daemon) restartServer(ctx context.Context, name string) (*admin.Restart
 		}
 	}
 
-	committed, err := reservation.Restart(precommit, d.restartCtx, true, nil)
+	committed, err := reservation.Restart(precommit, d.restartCtx, true)
 	if gate != nil && !committed {
 		gate.Abort()
 	}
