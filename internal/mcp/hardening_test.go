@@ -143,6 +143,9 @@ func TestRateLimitMiddleware_RejectsOverBurst(t *testing.T) {
 	if got := w.Header().Get("Retry-After"); got != "1" {
 		t.Errorf("expected Retry-After=1, got %q", got)
 	}
+	if got := w.Body.String(); got != "Too Many Requests. Retry after 1 second.\n" {
+		t.Errorf("rate limit body = %q, want delay matching Retry-After", got)
+	}
 }
 
 func TestRateLimitMiddleware_RefillsOverTime(t *testing.T) {

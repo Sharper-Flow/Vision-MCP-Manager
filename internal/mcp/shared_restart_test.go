@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -268,6 +269,45 @@ func sharedRestartRequest(t *testing.T, method, sessionID, accept, body string) 
 }
 
 const sharedRestartInitialize = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"restart-test","version":"1"}}}`
+
+func TestSharedAdmissionRefusalRetryDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		closed  bool
+		header  string
+		denial  string
+		message string
+		data    map[string]any
+	}{
+		{"restarting", false, "1", "shared-restarting", "shared downstream is restarting; retry admission. Retry after 1 second.", map[string]any{"type": "restarting", "reason": "restart_in_progress", "retryable": true}},
+		{"closed", true, "", "shared-closed", "shared session manager is closed", map[string]any{"type": "closed", "reason": "closed", "retryable": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := session.NewSharedSessionManager("refusal", testServerConfig(), testLogger(t), 0, nil)
+			defer sm.CloseAll()
+			gate := NewSharedRestartGate()
+			if tc.closed {
+				sm.CloseAll()
+			} else if err := gate.Close(); err != nil {
+				t.Fatal(err)
+			}
+			handler := NewProxyHandler(ProxyConfig{ServerName: "refusal", SharedManager: sm, SharedRestartGate: gate, Logger: testLogger(t)})
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, sharedRestartRequest(t, http.MethodPost, "", "application/json, text/event-stream", sharedRestartInitialize))
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != tc.header || w.Header().Get(gatewayDenialHeader) != tc.denial || w.Header().Get("Content-Type") != "application/json" {
+				t.Errorf("refusal status/headers = %d %v", w.Code, w.Header())
+			}
+			var got map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"jsonrpc": "2.0", "id": float64(1), "error": map[string]any{"code": float64(-32000), "message": tc.message, "data": tc.data}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("refusal body = %s, want %#v", w.Body.String(), want)
+			}
+		})
+	}
+}
 
 func TestSharedRestartProxyRefusesApplicationRequestsWhileClosed(t *testing.T) {
 	gate, sm, _, conns, handler := sharedRestartProxy(t, "restart-refusal")

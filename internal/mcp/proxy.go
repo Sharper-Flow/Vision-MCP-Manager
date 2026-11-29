@@ -696,7 +696,7 @@ func writeSharedAdmissionFailure(w http.ResponseWriter, r *http.Request, err err
 	}
 	w.Header().Set(gatewayDenialHeader, "shared-"+kind)
 	if retryable {
-		w.Header().Set("Retry-After", "1")
+		message += ". " + retryAfterHint(w, "1")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusServiceUnavailable)

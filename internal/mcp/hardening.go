@@ -215,11 +215,20 @@ func RateLimitMiddleware(burst int, interval time.Duration, logger ...*slog.Logg
 						slog.String("path", r.URL.Path),
 					)
 				}
-				w.Header().Set("Retry-After", "1")
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+				retry := retryAfterHint(w, "1")
+				http.Error(w, "Too Many Requests. "+retry, http.StatusTooManyRequests)
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func retryAfterHint(w http.ResponseWriter, seconds string) string {
+	w.Header().Set("Retry-After", seconds)
+	unit := "seconds"
+	if seconds == "1" {
+		unit = "second"
+	}
+	return "Retry after " + seconds + " " + unit + "."
 }
