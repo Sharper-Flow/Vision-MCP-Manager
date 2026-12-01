@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -295,7 +297,7 @@ func TestRespawnRemovalInsideSpawnWindowLeavesNoStaleOwner(t *testing.T) {
 // error is the close cutting the in-flight request and is retried too. Any
 // other status fails immediately. A 200 persisted until the deadline proves
 // the dead generation still dispatches.
-func waitForTerminalClose404(t *testing.T, ctx context.Context, ts *httptest.Server, sessionID string) {
+func waitForTerminalClose404(t *testing.T, ctx context.Context, ts *httptest.Server, sessionID string) string {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	var lastErr error
@@ -312,10 +314,10 @@ func waitForTerminalClose404(t *testing.T, ctx context.Context, ts *httptest.Ser
 		if err != nil {
 			lastErr = err
 		} else {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusNotFound {
-				return
+				return string(body)
 			}
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("raw tools/call on the expired session returned status %d, want 404", resp.StatusCode)
@@ -328,6 +330,86 @@ func waitForTerminalClose404(t *testing.T, ctx context.Context, ts *httptest.Ser
 			t.Fatal("expired session remains reusable: status 200 persisted until the deadline, want 404")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func rawInitialize(t *testing.T, ctx context.Context, ts *httptest.Server) (sessionID, protocolVersion string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	defer resp.Body.Close()
+	sessionID = resp.Header.Get("Mcp-Session-Id")
+	if sessionID != "" {
+		// The SDK session outlives the HTTP request. Clean it up if the test
+		// fails before proving that the terminal close did so.
+		t.Cleanup(func() {
+			if t.Failed() {
+				if err := deleteProbeSession(ts.Client(), ts.URL, "", sessionID); err != nil {
+					t.Errorf("cleanup upstream session: %v", err)
+				}
+			}
+		})
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("initialize status = %d, body = %s, want 200", resp.StatusCode, body)
+	}
+	if sessionID == "" {
+		t.Fatal("initialize returned empty Mcp-Session-Id")
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		var message struct {
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			} `json:"result"`
+			Error json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &message); err != nil {
+			t.Fatalf("initialize response JSON: %v", err)
+		}
+		if len(message.Error) != 0 && string(message.Error) != "null" {
+			t.Fatalf("initialize JSON-RPC error: %s", message.Error)
+		}
+		if message.Result.ProtocolVersion == "" {
+			t.Fatal("initialize returned empty protocolVersion")
+		}
+		return sessionID, message.Result.ProtocolVersion
+	}
+	t.Fatalf("initialize response has no data: line: %v", scanner.Err())
+	return "", ""
+}
+
+func rawNotifyInitialized(t *testing.T, ctx context.Context, ts *httptest.Server, sessionID, protocolVersion string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Mcp-Session-Id", sessionID)
+	req.Header.Set("Mcp-Protocol-Version", protocolVersion)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("initialized notification: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("initialized notification status = %d, body = %s, want 202", resp.StatusCode, body)
 	}
 }
 
@@ -542,14 +624,11 @@ func TestAbandonedRespawnDetachesAndNextCallRespawns(t *testing.T) {
 	}
 }
 
-// TestExpiredSharedStartupTerminalCloseInvalidatesUpstream proves the
-// terminal finalization of a shared proxy whose downstream expired during
-// startup: late initialization must not publish the dead owner back into the
-// indexes, and the late-initialized upstream session is closed through the
-// re-armed close path, so a raw tools/call reusing the expired session id is
-// answered 404 instead of dispatching into the dead generation. Publishing
-// the dead owner used to leave the expired upstream usable, answering 200
-// with an isError result on every attempt.
+// TestExpiredSharedStartupTerminalCloseInvalidatesUpstream splits the handshake
+// and forces expiry inside the factory. A witness lease proves the first close
+// returned before the upstream session existed. The re-armed close retires the
+// late-initialized upstream: the streamable handler must return "session not
+// found", since Vision's "session unavailable" would indicate a republished dead owner.
 func TestExpiredSharedStartupTerminalCloseInvalidatesUpstream(t *testing.T) {
 	skipIfNoNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -558,56 +637,80 @@ func TestExpiredSharedStartupTerminalCloseInvalidatesUpstream(t *testing.T) {
 	cfg.SessionTimeout = config.Duration(time.Nanosecond)
 	owner := metrics.NewServerMetrics()
 	var sm *session.SharedSessionManager
-	// The shared manager holds sm.mu while it spawns, but the reaper retires
-	// the fresh lease under refMu independently. Hold the spawn inside the
-	// hook until the lease is gone, so the expiry provably lands inside the
-	// startup window.
+	witnessRegistered := make(chan error, 1)
+	var firstClose sync.Once
 	logger := slog.New(&spawnWindowHookHandler{
 		base: slog.NewTextHandler(io.Discard, nil),
 		hook: func(r slog.Record) {
-			if r.Message != "spawning shared downstream subprocess" {
-				return
-			}
-			deadline := time.Now().Add(5 * time.Second)
-			for sm.SessionCount() != 0 {
-				if time.Now().After(deadline) {
-					t.Error("real reaper did not remove the pending lease")
+			switch r.Message {
+			case "shared proxy session established":
+				if n := sm.SessionCount(); n != 1 {
+					t.Errorf("manager population at factory completion = %d, want 1", n)
+				}
+				sm.StartReaper(ctx, time.Millisecond)
+				select {
+				case err := <-witnessRegistered:
+					if err != nil {
+						t.Errorf("witness lease: %v", err)
+						return
+					}
+				case <-ctx.Done():
+					t.Errorf("real reaper did not retire the startup lease before the factory returned: leases=%d", sm.SessionCount())
 					return
 				}
-				time.Sleep(time.Millisecond)
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				for sm.SessionCount() != 0 {
+					select {
+					case <-ticker.C:
+					case <-ctx.Done():
+						t.Errorf("real reaper did not retire the startup lease before the factory returned: leases=%d", sm.SessionCount())
+						return
+					}
+				}
+			case "closing proxy session downstream":
+				var idle bool
+				r.Attrs(func(a slog.Attr) bool {
+					if a.Key == "reason" && a.Value.String() == "idle_timeout" {
+						idle = true
+					}
+					return true
+				})
+				if idle {
+					firstClose.Do(func() {
+						// Reaper passes run serially on one goroutine, so only a later
+						// pass can retire this witness. Zero leases after it exists
+						// proves the first close returned before the factory returned,
+						// and thus before the upstream existed. Zero alone only proves
+						// removal, which precedes the close's upstream-session read.
+						_, err := sm.GetOrCreateSession(ctx, "expired-startup-terminal-witness")
+						witnessRegistered <- err
+					})
+				}
 			}
 		},
 	})
 	sm = session.NewSharedSessionManager("expired-startup-terminal", cfg, logger, 0, owner)
-	defer sm.CloseAll()
+	t.Cleanup(sm.CloseAll)
 	ts := httptest.NewServer(NewProxyHandler(ProxyConfig{
 		ServerName:    "expired-startup-terminal",
 		SharedManager: sm,
 		Metrics:       owner,
 		Logger:        logger,
 	}))
-	defer ts.Close()
-	sm.StartReaper(ctx, time.Millisecond)
-	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "probe", Version: "1"}, nil)
-	cs, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
+	t.Cleanup(ts.Close)
+	sessionID, protocolVersion := rawInitialize(t, ctx, ts)
 	if n := sm.SessionCount(); n != 0 {
 		t.Fatalf("manager population = %d, want 0", n)
 	}
 	if got := owner.Snapshot().ActiveSessions; got != 0 {
-		t.Fatalf("active sessions = %d, want 0 before the raw call", got)
+		t.Fatalf("active sessions = %d, want 0 before the notification", got)
 	}
-
-	// Lifecycle completion evidence in place of a request barrier: the
-	// terminal close removes the session from the streamable handler a
-	// moment after initialization completes, so the raw call is answered
-	// 404. The close may cut an in-flight raw call while it retires the
-	// session; a 200 means the dead generation still dispatches, which the
-	// unfixed proxy returned on every attempt until the deadline.
-	waitForTerminalClose404(t, ctx, ts, cs.ID())
+	rawNotifyInitialized(t, ctx, ts, sessionID, protocolVersion)
+	body := waitForTerminalClose404(t, ctx, ts, sessionID)
+	if !strings.Contains(body, "session not found") {
+		t.Fatalf("terminal 404 came from %q, want the streamable handler's session not found", strings.TrimSpace(body))
+	}
 	if n := sm.SessionCount(); n != 0 {
 		t.Errorf("manager population after the terminal close = %d, want 0", n)
 	}
