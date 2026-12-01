@@ -346,11 +346,22 @@ func rawInitialize(t *testing.T, ctx context.Context, ts *httptest.Server) (sess
 		t.Fatalf("initialize: %v", err)
 	}
 	defer resp.Body.Close()
+	sessionID = resp.Header.Get("Mcp-Session-Id")
+	if sessionID != "" {
+		// The SDK session outlives the HTTP request. Clean it up if the test
+		// fails before proving that the terminal close did so.
+		t.Cleanup(func() {
+			if t.Failed() {
+				if err := deleteProbeSession(ts.Client(), ts.URL, "", sessionID); err != nil {
+					t.Errorf("cleanup upstream session: %v", err)
+				}
+			}
+		})
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("initialize status = %d, body = %s, want 200", resp.StatusCode, body)
 	}
-	sessionID = resp.Header.Get("Mcp-Session-Id")
 	if sessionID == "" {
 		t.Fatal("initialize returned empty Mcp-Session-Id")
 	}
@@ -626,7 +637,7 @@ func TestExpiredSharedStartupTerminalCloseInvalidatesUpstream(t *testing.T) {
 	cfg.SessionTimeout = config.Duration(time.Nanosecond)
 	owner := metrics.NewServerMetrics()
 	var sm *session.SharedSessionManager
-	expired := make(chan struct{})
+	witnessRegistered := make(chan error, 1)
 	var firstClose sync.Once
 	logger := slog.New(&spawnWindowHookHandler{
 		base: slog.NewTextHandler(io.Discard, nil),
@@ -638,7 +649,11 @@ func TestExpiredSharedStartupTerminalCloseInvalidatesUpstream(t *testing.T) {
 				}
 				sm.StartReaper(ctx, time.Millisecond)
 				select {
-				case <-expired:
+				case err := <-witnessRegistered:
+					if err != nil {
+						t.Errorf("witness lease: %v", err)
+						return
+					}
 				case <-ctx.Done():
 					t.Errorf("real reaper did not retire the startup lease before the factory returned: leases=%d", sm.SessionCount())
 					return
@@ -668,25 +683,22 @@ func TestExpiredSharedStartupTerminalCloseInvalidatesUpstream(t *testing.T) {
 						// proves the first close returned before the factory returned,
 						// and thus before the upstream existed. Zero alone only proves
 						// removal, which precedes the close's upstream-session read.
-						if _, err := sm.GetOrCreateSession(ctx, "expired-startup-terminal-witness"); err != nil {
-							t.Errorf("witness lease: %v", err)
-							return
-						}
-						close(expired)
+						_, err := sm.GetOrCreateSession(ctx, "expired-startup-terminal-witness")
+						witnessRegistered <- err
 					})
 				}
 			}
 		},
 	})
 	sm = session.NewSharedSessionManager("expired-startup-terminal", cfg, logger, 0, owner)
-	defer sm.CloseAll()
+	t.Cleanup(sm.CloseAll)
 	ts := httptest.NewServer(NewProxyHandler(ProxyConfig{
 		ServerName:    "expired-startup-terminal",
 		SharedManager: sm,
 		Metrics:       owner,
 		Logger:        logger,
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
 	sessionID, protocolVersion := rawInitialize(t, ctx, ts)
 	if n := sm.SessionCount(); n != 0 {
 		t.Fatalf("manager population = %d, want 0", n)
