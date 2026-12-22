@@ -83,6 +83,21 @@ func TestProxyLogsTruncatedDownstreamWireError(t *testing.T) {
 	}
 }
 
+func TestProxyTruncatesDownstreamWireErrorDataAtRuneBoundary(t *testing.T) {
+	var logs bytes.Buffer
+	// The three-byte rune starting at offset 2047 straddles the 2048-byte cap.
+	data := json.RawMessage(`"` + strings.Repeat("x", 2046) + strings.Repeat("€", 400) + `"`)
+	client := wireErrorProxyClient(t, "downstream failure", data, &logs, false)
+	_, _ = client.CallTool(context.Background(), &sdk.CallToolParams{Name: "failure"})
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry["data"] != string(data[:2047]) {
+		t.Fatalf("got data suffix %q, want cut before the straddling rune", entry["data"].(string)[2040:])
+	}
+}
+
 func TestProxyClassifiesWireErrorBeforeForwarding(t *testing.T) {
 	var logs bytes.Buffer
 	client := wireErrorProxyClient(t, "client is closing", json.RawMessage(`{"reason":"closed"}`), &logs, false)

@@ -50,6 +50,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Sharper-Flow/Vision-MCP-Manager/internal/metrics"
 	"github.com/Sharper-Flow/Vision-MCP-Manager/internal/reachability"
@@ -1873,7 +1874,11 @@ func (ps *proxySession) callDownstreamTool(ctx context.Context, req *mcp.CallToo
 	if errors.As(callErr, &wireErr) {
 		data := wireErr.Data
 		if len(data) > downstreamErrorDataLogLimit {
-			data = data[:downstreamErrorDataLogLimit]
+			cut := downstreamErrorDataLogLimit
+			for cut > 0 && !utf8.RuneStart(data[cut]) {
+				cut--
+			}
+			data = data[:cut]
 		}
 		attrs = append(attrs, slog.Int64("code", wireErr.Code), slog.String("data", string(data)))
 	}
