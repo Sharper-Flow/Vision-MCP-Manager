@@ -1804,6 +1804,8 @@ func (ps *proxySession) getDownstream(ctx context.Context) (*mcp.ClientSession, 
 	return ds, closed, nil
 }
 
+const downstreamErrorDataLogLimit = 2048
+
 func (ps *proxySession) callDownstreamTool(ctx context.Context, req *mcp.CallToolRequest, toolName string) (*mcp.CallToolResult, error) {
 	if ps.circuitBreaker != nil && !ps.circuitBreaker.allow() {
 		err := &CircuitOpenError{Server: ps.serverName, RetryIn: ps.circuitBreaker.retryIn()}
@@ -1863,10 +1865,26 @@ func (ps *proxySession) callDownstreamTool(ctx context.Context, req *mcp.CallToo
 		ps.circuitBreaker.recordFailure()
 	}
 	classifiedErr := ps.recordForwardingFailure(classifyToolCallError(lastErr, false, ps.retryConfig.RetryableErrors))
-	ps.logger.Error("downstream tool call failed without replay",
+	attrs := []slog.Attr{
 		slog.String("tool", toolName),
 		slog.String("error", classifiedErr.Error()),
-	)
+	}
+	var wireErr *jsonrpc.Error
+	if errors.As(callErr, &wireErr) {
+		data := wireErr.Data
+		if len(data) > downstreamErrorDataLogLimit {
+			data = data[:downstreamErrorDataLogLimit]
+		}
+		attrs = append(attrs, slog.Int64("code", wireErr.Code), slog.String("data", string(data)))
+	}
+	ps.logger.LogAttrs(ctx, slog.LevelError, "downstream tool call failed without replay", attrs...)
+	var availabilityErr *AvailabilityError
+	if errors.As(classifiedErr, &availabilityErr) {
+		return nil, classifiedErr
+	}
+	if wireErr != nil {
+		return nil, wireErr
+	}
 	return nil, classifiedErr
 }
 
